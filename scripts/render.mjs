@@ -69,9 +69,9 @@ for (let i = 0; i < argv.length; i++) {
     case '--keep-frames': opt.keepFrames = true; break
     case '--check': opt.check = true; break
     case '--jobs': opt.jobs = Math.max(0, Math.min(8, Number(val()) || 0)); break
+    case '--chunk': opt.chunk = Math.max(0, Number(val()) || 0); break
     case '--resume': opt.resume = true; break
     case '--no-resume': opt.resume = false; break
-    case '--allow-heavy': opt.allowHeavy = true; break
     case '--quiet': opt.quiet = true; break
     case '-h': case '--help': printHelp(); process.exit(0)
     default: die(`未知参数 ${a}（--help 查看用法）`)
@@ -107,7 +107,9 @@ function printHelp() {
   --keep-frames       保留 PNG 帧序列
   --resume            续渲（默认开）：上次渲染中断后保留的帧，内容未变就直接复用
   --no-resume         丢弃残留帧序列，从第 0 帧重渲
-  --allow-heavy       允许 60fps + 运动模糊（4 倍子帧，10 秒片就是 7200 帧），默认拒绝
+  --chunk <n>         每渲染 n 帧换一个全新的 Chrome（默认 300）。
+                      长片连续截图会让浏览器累积状态，4 倍子帧（运动模糊）时更早触发
+                      CDP 截图超时；分块换进程从根上避免累积。0 = 不换（旧行为）
   --chrome <path>     指定浏览器可执行文件
   --check             只做环境体检
   --quiet             安静模式`)
@@ -356,6 +358,7 @@ async function launchOnce(chromePath, glArgs) {
     await sleep(100)
   }
   if (!wsUrl) { try { proc.kill() } catch {}; throw new Error('连不上浏览器调试端点') }
+  try { proc.unref() } catch {}
   return {
     proc, userDir, port,
     async connect() {
@@ -371,15 +374,23 @@ async function launchOnce(chromePath, glArgs) {
       // Windows 下 Chrome 是一棵进程树，proc.kill() 只杀主进程，会留下 GPU/渲染子进程拖住退出
       try {
         if (process.platform === 'win32') {
-          spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
+          spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).unref()
         } else {
           proc.kill('SIGKILL')
         }
       } catch { try { proc.kill() } catch {} }
       await sleep(150)
-      // 临时 profile 有上千个小文件，在 Windows 上同步删要十几秒（杀软逐个扫）。
-      // 不能让清理拖住收尾：后台删，删不完留给下次启动的 stale 清理。
-      rm(userDir, { recursive: true, force: true }).catch(() => {})
+      // 临时 profile 有上千个小文件，Windows 上删一次要十几秒。
+      // 不能在这个进程里删：未 await 的 rm 仍会让 Node 的事件循环一直等它完成，
+      // 于是每次 render 进程退出都白等十几秒（实测 15.4s 里 14.2s 是在等删除）。
+      // 用 detached 子进程后台删，本进程立即退出；删不完留给下次启动的 stale 清理。
+      try {
+        if (process.platform === 'win32') {
+          spawn('cmd', ['/c', 'rmdir', '/s', '/q', userDir], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
+        } else {
+          spawn('rm', ['-rf', userDir], { detached: true, stdio: 'ignore' }).unref()
+        }
+      } catch {}
     },
   }
 }
@@ -430,6 +441,9 @@ async function launchChrome(chromePath) {
 
 // ---------------------------------------------------------------- main
 
+const T0 = Date.now()
+const dbg = (m) => { if (process.env.MV_DEBUG) console.error(`[mv] ${m} +${Date.now() - T0}ms`) }
+
 const chromePath = findChrome()
 if (!chromePath) die('找不到 Chrome/Edge。用 --chrome <path> 指定，或安装其一。')
 const ffmpeg = findFfmpeg()
@@ -439,8 +453,10 @@ const rootDir = path.dirname(htmlAbs)
 let serverInfo = null
 if (opt.serve) serverInfo = await startServer(rootDir)
 
-const browser = await launchChrome(chromePath)
+let browser = await launchChrome(chromePath)
+dbg('chrome launched')
 const mainCdp = await browser.connect()
+dbg('main connected')
 
 // ---- 多 tab 并行：--jobs N 在同一个 Chrome 里开 N 个 target ----
 // 不是多进程：每个 Chrome 有自己的 GPU/合成器上下文，进程间抢 CPU 反而更慢（见上面的单实例锁）。
@@ -449,7 +465,7 @@ const mainCdp = await browser.connect()
 // 8 路与 16 路都没有额外收益，瓶颈在浏览器进程的截图序列化而不是核数。所以 4 是甜点。
 const autoJobs = Math.min(4, Math.max(1, Math.floor(os.cpus().length / 2)))
 const JOBS = opt.jobs > 0 ? opt.jobs : autoJobs
-const conns = [mainCdp]
+let conns = [mainCdp]
 
 try {
   if (JOBS > 1) {
@@ -485,16 +501,28 @@ try {
   })()`
 
   // 每个 tab 都要独立走一遍加载 + 字体 + scene.ready，否则第一个 tab 的截图是暖的、后面的是冷的
+  // 注意：不依赖 Page.loadEventFired 事件。实测某些场景（demo-scene）该事件收不到，
+  // 会固定睡满 15 秒才继续——分块换浏览器时这个 15 秒会乘以块数，必须改成轮询 readyState。
   const boot = async (c) => {
+    const tb = Date.now()
     await c.send('Page.enable')
     await c.send('Runtime.enable')
-    const loaded = new Promise((res) => c.on('Page.loadEventFired', res))
     await c.send('Page.navigate', { url })
-    await Promise.race([loaded, sleep(15000)])
+    let complete = false
+    for (let i = 0; i < 200; i++) {
+      try {
+        if (await c.evaluate('document.readyState === "complete"')) { complete = true; break }
+      } catch { /* 导航中执行上下文还没建好 */ }
+      await sleep(50)
+    }
+    if (!complete) log('  警告：页面 10 秒内未进入 complete，仍继续尝试 scene.ready')
+    if (process.env.MV_DEBUG) console.error(`[mv] boot navigated+complete ${Date.now() - tb}ms`)
     await c.evaluate(READY, { awaitPromise: true })
+    if (process.env.MV_DEBUG) console.error(`[mv] boot ready ${Date.now() - tb}ms`)
   }
   await Promise.all(conns.map(boot))
-  const cdp = mainCdp
+  dbg('all tabs booted')
+  let cdp = mainCdp
 
   const meta = await cdp.evaluate(`(() => {
     const S = window.scene;
@@ -516,15 +544,6 @@ try {
   if (!opt.fps && meta.fps) log(`  帧率取自 scene.fps = ${meta.fps}`)
   const DUR = Number(opt.duration || meta.duration)
   if (!DUR || DUR <= 0) die('拿不到时长：给 --duration 或让 scene.duration 有值')
-  if (opt.motionBlur > 0 && FPS >= 60 && !opt.allowHeavy) {
-    const frames = Math.round(DUR * FPS * 4)
-    die(`默认拒绝 60fps + 运动模糊：${DUR}s 会变成 ${frames} 帧（4 倍子帧）。
-  实测这条组合在长片里必然触发 CDP 截图超时，而且失败一次就白烧十几分钟。
-  续渲（--resume）能救回已渲帧，但更好的做法：
-    · 要顺滑用 60fps 无模糊（--fps 60 --motion-blur 0），或
-    · 要快门用 30fps + 180°（--fps 30 --motion-blur 180）。
-  两者都试过还不够、明确要 60fps 快门，再加 --allow-heavy。`)
-  }
 
   for (const c of conns) {
     await c.send('Emulation.setDeviceMetricsOverride', {
@@ -697,29 +716,97 @@ try {
     const RENDER_FPS = FPS * SUB
     const mixFrames = opt.motionBlur > 0 ? Math.max(1, Math.round(SUB * opt.motionBlur / 360)) : 1
     const total = Math.max(1, Math.round(DUR * RENDER_FPS))
-    // 帧序号从共享游标里领，谁渲完谁领下一帧 —— 各场景每帧耗时不完全均匀，
-    // 静态分段会让快的 tab 提前空转，共享游标能自动均衡。
-    let cursor = 0
+    // 长片连续截图会让 Chrome 累积状态（渲染进程/GPU/合成器缓存），
+    // 4 倍子帧的运动模糊会更早撞上 120s 的 CDP 截图超时。这不是某一帧算不动，
+    // 而是"一个浏览器跑了几千帧"。所以按块换一个全新的 Chrome：
+    // 每 CHUNK 帧关掉旧浏览器、起新浏览器重载页面，再继续下一批帧。
+    // 换浏览器只损失 1–2 秒启动，远小于一次超时丢掉几百帧的代价。
+    const CHUNK = opt.chunk === undefined ? 300 : opt.chunk
+    if (opt.motionBlur > 0 && FPS >= 60) {
+      log(`  提示：60fps + ${opt.motionBlur}° 运动模糊 = ${total} 帧（4 倍子帧），按每 ${CHUNK || total} 帧换浏览器渲染`)
+    }
     let done = 0
     const tick = Math.max(15, Math.round(RENDER_FPS / 2))
-    const drain = async (c) => {
-      while (true) {
-        const i = cursor++
-        if (i >= total) break
-        const t = i / RENDER_FPS
-        const f = path.join(framesDir, `f${String(i).padStart(5, '0')}.png`)
-        if (!reusable.has(i)) {
-          await c.evaluate(seekScript(t))
-          await shot(f, c)
+
+    const resetWorkers = async () => {
+      dbg('recycle: closing')
+      for (const c of conns) { try { c.close() } catch {} }
+      await browser.dispose()
+      dbg('recycle: disposed')
+      browser = await launchChrome(chromePath)
+      dbg('recycle: launched')
+      const m = await browser.connect()
+      dbg('recycle: connected')
+      cdp = m
+      const cs = [m]
+      if (JOBS > 1) {
+        const created = []
+        for (let i = 1; i < JOBS; i++) {
+          const r = await m.send('Target.createTarget', { url: 'about:blank', background: true })
+          if (r && r.targetId) created.push(r.targetId)
         }
-        produced.push(f)
-        done++
-        if (!opt.quiet && (done === 1 || done % tick === 0 || done === total)) {
-          log(`  渲染 ${done}/${total} 帧 (t=${t.toFixed(2)}s)`)
+        const list = await (await fetch(`http://127.0.0.1:${browser.port}/json/list`)).json()
+        for (const tid of created) {
+          const t = list.find((x) => x.id === tid && x.webSocketDebuggerUrl)
+          if (!t) throw new Error('换浏览器后开不出额外 tab')
+          const ws = new WebSocket(t.webSocketDebuggerUrl)
+          await new Promise((res, rej) => {
+            ws.addEventListener('open', res, { once: true })
+            ws.addEventListener('error', () => rej(new Error('额外 tab 的 WebSocket 连接失败')), { once: true })
+            setTimeout(() => rej(new Error('额外 tab 的 WebSocket 连接超时')), 15000)
+          })
+          cs.push(new CDP(ws))
+        }
+      }
+      conns = cs
+      await Promise.all(conns.map(boot))
+  dbg('all tabs booted')
+      for (const c of conns) {
+        await c.send('Emulation.setDeviceMetricsOverride', {
+          width: W, height: H, deviceScaleFactor: Number(opt.scale) || 1, mobile: false,
+        })
+        if (opt.alpha) {
+          await c.send('Emulation.setDefaultBackgroundColorOverride', { color: { r: 0, g: 0, b: 0, a: 0 } })
         }
       }
     }
-    await Promise.all(conns.map(drain))
+
+    let next = 0
+    while (next < total) {
+      const start = next
+      const end = Math.min(total, start + (CHUNK > 0 ? CHUNK : total))
+      if (start > 0 && CHUNK > 0) {
+        let allReused = true
+        for (let i = start; i < end; i++) if (!reusable.has(i)) { allReused = false; break }
+        if (!allReused) {
+          await resetWorkers()
+          log(`  分块 ${start + 1}-${end}/${total}：已换新浏览器（每 ${CHUNK} 帧换一次）`)
+        }
+      }
+      // 帧序号从共享游标里领，谁渲完谁领下一帧 —— 各场景每帧耗时不完全均匀，
+      // 静态分段会让快的 tab 提前空转，共享游标能自动均衡。
+      let cursor = start
+      const drain = async (c) => {
+        while (true) {
+          const i = cursor++
+          if (i >= end) break
+          const t = i / RENDER_FPS
+          const f = path.join(framesDir, `f${String(i).padStart(5, '0')}.png`)
+          if (!reusable.has(i)) {
+            await c.evaluate(seekScript(t))
+            await shot(f, c)
+          }
+          if (process.env.MV_DEBUG) dbg(`frame ${i}`)
+          produced.push(f)
+          done++
+          if (!opt.quiet && (done === 1 || done % tick === 0 || done === total)) {
+            log(`  渲染 ${done}/${total} 帧 (t=${t.toFixed(2)}s)`)
+          }
+        }
+      }
+      await Promise.all(conns.map(drain))
+      next = end
+    }
     produced.sort()
     log(`  帧序列完成：${total} 帧 @ ${RENDER_FPS}fps，${((Date.now() - t0) / 1000).toFixed(1)}s`)
 
@@ -820,7 +907,20 @@ try {
     }, null, 2))
   }
 } finally {
+  dbg('entering finally')
   for (const c of conns) { try { c.close() } catch {} }
   await browser.dispose()
-  if (serverInfo) serverInfo.server.close()
+  if (serverInfo) {
+    try { serverInfo.server.closeAllConnections?.() } catch {}
+    serverInfo.server.close()
+  }
+  dbg('disposed')
 }
+if (process.env.MV_DEBUG) {
+  const hs = process._getActiveHandles().map((h) => h.constructor?.name || typeof h).join(',')
+  const reqs = process._getActiveRequests().map((h) => h.constructor?.name || typeof h).join(',')
+  console.error(`[mv] active handles: ${hs}; requests: ${reqs}`)
+}
+// 显式收尾：HTTP server / fetch 的 keep-alive socket 会让 Node 事件循环空等约 15 秒。
+// 结果已经全部写到 stdout，等 stdout flush 后直接退出，别等这些 socket 自然超时。
+process.stdout.write('', () => process.exit(0))

@@ -105,7 +105,11 @@ description: '用代码做动画、视频和配乐：片头/动效/字幕动画/
   中断后同一命令重跑从第 1437 帧继续；改了源文件签名变，自动清空旧帧从 0 开始
 - `--still ... --sheet` 真正拼接触表（之前 still 模式忽略 `--sheet`）
 - `--still` 不占视频渲染的单实例锁（关键帧几十毫秒，不该被十分钟的视频渲染挡住）
-- 60fps + 运动模糊默认拒绝，除非显式 `--allow-heavy`（先用 60fps 无模糊或 30fps + 180°）
+- **长片按块换浏览器**：默认每 300 帧换一个全新 Chrome（`--chunk n` 可调，0 关闭）。
+  60fps + 运动模糊不再被禁止——它只是帧数多（4 倍子帧），根因是一个 Chrome 跑几千帧后
+  累积状态触发 CDP 截图超时，换浏览器即可根治，而不是靠禁用这个组合
+- **修复每次 render 进程退出空等 15 秒**：HTTP server / fetch 的 keep-alive socket 让 Node
+  事件循环空等；61 次渲染约浪费 14 分钟。现在结果写完 stdout 后显式退出
 - 等渲染用后台 job + `job_output wait`，**禁止 `Start-Sleep` 轮询**；子代理只交 HTML / still，
   视频渲染由主控统一排队
 
@@ -200,10 +204,12 @@ description: '用代码做动画、视频和配乐：片头/动效/字幕动画/
     把渲染放进后台 job，用 `job_output wait: true`（或等完成通知）一次拿到结果；
     轮询 60 次等于 60 次模型往返 + 60 次 prefill，什么也没换来。
     锁被占时不要循环重试：`--still` 不占锁可以直接跑；视频渲染排队等主控统一渲。
-16. **60fps + 运动模糊是默认禁区。**
-    它等于 4 倍子帧（10 秒片 7200 帧），实测长片必撞 CDP 截图超时。
-    要顺滑用 60fps 无模糊，要快门用 30fps + 180°；两者都不够再加 `--allow-heavy`。
-    真撞了超时就用第 14 条续渲救回已渲帧。
+16. **长片按块换浏览器，不要一个 Chrome 跑到底。**
+    `render.mjs` 默认每 300 帧（`--chunk 300`）关掉旧 Chrome、起新 Chrome 继续；
+    60fps + 运动模糊也照常跑（4 倍子帧 = 更多块），不需要任何“放行”参数。
+    实测一个 Chrome 连续截图几千帧后会累积状态并触发 120s `CDP 超时`；
+    分块把浏览器生命周期截断，配合第 14 条的 `--resume`，超时也不会丢已渲帧。
+    不要把“60fps + 快门”当禁区：那是把渲染器的缺陷转嫁给用户。
 
 ---
 
@@ -575,7 +581,7 @@ node scripts/audit.mjs --video out/v.gif --loop           # 循环接缝检查
 node scripts/audit.mjs --video out/v.mp4 --json out/audit.json
 ```
 
-`render.mjs` 参数：`--html --out --fps --duration --width --height --scale --format(mp4|webm|gif|webp|apng|png) --still --sheet --alpha --file --keep-frames --jobs --resume --no-resume --allow-heavy --chrome --check --quiet`
+`render.mjs` 参数：`--html --out --fps --duration --width --height --scale --format(mp4|webm|gif|webp|apng|png) --still --sheet --alpha --file --keep-frames --jobs --chunk --resume --no-resume --chrome --check --quiet`
 `verify.mjs` 参数：`--html --select --props --from --to --steps --idempotent --all --json --file --chrome`
 `audit.mjs` 参数：`--video --fps --duration --width --height --grid --loop --pixel-thresh --json --quiet`
 

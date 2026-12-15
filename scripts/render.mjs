@@ -501,8 +501,8 @@ try {
   })()`
 
   // 每个 tab 都要独立走一遍加载 + 字体 + scene.ready，否则第一个 tab 的截图是暖的、后面的是冷的
-  // 注意：不依赖 Page.loadEventFired 事件。实测某些场景（demo-scene）该事件收不到，
-  // 会固定睡满 15 秒才继续——分块换浏览器时这个 15 秒会乘以块数，必须改成轮询 readyState。
+  // 不依赖 Page.loadEventFired 事件：事件错过时会白等 15 秒才继续，
+  // 改为轮询 readyState（分块换浏览器时每个块都要启动页面）。
   const boot = async (c) => {
     const tb = Date.now()
     await c.send('Page.enable')

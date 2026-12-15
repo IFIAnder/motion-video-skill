@@ -156,6 +156,12 @@ const k = phase < 0.5 ? phase * 2 : 2 - phase * 2;   // 三角波，首末相接
   `getTotalLength()`/`getBoundingClientRect()` 写在 `seek` 里
 - 想更快：先 `--still` 只出 3 帧看构图；确认后整片只渲一次
 - 想更锐：`--scale 2`（渲染 3840x2160 再缩到 1080p），代价 3–4 倍时间
+- 60 秒 60fps = 3600 帧；一部八章作品集实测四个会话共跑 18 次 `CDP 超时：Page.captureScreenshot`。
+  **渲染中断后不要从第 0 帧重来**：`--resume` 默认开，重跑同一命令会复用残帧（`续渲：复用已有 1437/1440 帧`）。
+- `Start-Sleep` 轮询等渲染/等锁是纯浪费（一次实录里 60 次列表轮询吃掉 16.7 分钟）：
+  用后台 job + `job_output wait`，锁被占时让 `--still` 先跑（不占锁）或排队等主控。
+- `60fps + 运动模糊` 是 4 倍子帧（60 秒 14400 帧），默认被 `render.mjs` 拒绝；
+  真需要再加 `--allow-heavy`，否则用 60fps 无模糊或 30fps + 180°。
 
 ---
 

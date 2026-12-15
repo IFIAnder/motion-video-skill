@@ -33,13 +33,14 @@ import { mkdir, writeFile, readFile, readdir, rm, stat } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
+import { createHash } from 'node:crypto'
 
 // ---------------------------------------------------------------- args
 
 const argv = process.argv.slice(2)
 // fps 默认留空：让 scene.fps 有机会生效（曾经写死 30，导致场景里声明 fps:15 仍按 30 渲，
 // 随后 audit --fps 15 把整条时间轴标错一倍）。最终取值 = --fps || scene.fps || 30。
-const opt = { fps: undefined, scale: 1, format: 'mp4', sheet: false, alpha: false, serve: true, guides: false, motionBlur: 0, jobs: 0 }
+const opt = { fps: undefined, scale: 1, format: 'mp4', sheet: false, alpha: false, serve: true, guides: false, motionBlur: 0, jobs: 0, resume: true }
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i]
   const val = () => {
@@ -68,6 +69,9 @@ for (let i = 0; i < argv.length; i++) {
     case '--keep-frames': opt.keepFrames = true; break
     case '--check': opt.check = true; break
     case '--jobs': opt.jobs = Math.max(0, Math.min(8, Number(val()) || 0)); break
+    case '--resume': opt.resume = true; break
+    case '--no-resume': opt.resume = false; break
+    case '--allow-heavy': opt.allowHeavy = true; break
     case '--quiet': opt.quiet = true; break
     case '-h': case '--help': printHelp(); process.exit(0)
     default: die(`未知参数 ${a}（--help 查看用法）`)
@@ -101,6 +105,9 @@ function printHelp() {
                       普通 DOM 场景两者一样快，因为瓶颈在截图不在光栅化。见源码注释
   --file              用 file:// 加载（默认起临时静态服务器，对 ES module 友好）
   --keep-frames       保留 PNG 帧序列
+  --resume            续渲（默认开）：上次渲染中断后保留的帧，内容未变就直接复用
+  --no-resume         丢弃残留帧序列，从第 0 帧重渲
+  --allow-heavy       允许 60fps + 运动模糊（4 倍子帧，10 秒片就是 7200 帧），默认拒绝
   --chrome <path>     指定浏览器可执行文件
   --check             只做环境体检
   --quiet             安静模式`)
@@ -165,7 +172,7 @@ if (!existsSync(opt.html)) die(`找不到 HTML：${opt.html}`)
 // ---- 单实例锁：并发起多个 Chrome 会互相抢 CPU，实际比串行更慢 ----
 // （实测：一个 4 并发 × 4 倍子帧的任务，CPU 全被 swiftshader 软件渲染吃掉，
 //   单进程跑完反而更快。真要并行就在一个 Chrome 里开多个 tab，见 cinema-grade.md §9）
-if (!opt.allowConcurrent) {
+if (!opt.allowConcurrent && !opt.still) {
   const lockFile = path.join(os.tmpdir(), 'motion-video-render.lock')
   let holder = null
   try {
@@ -509,6 +516,15 @@ try {
   if (!opt.fps && meta.fps) log(`  帧率取自 scene.fps = ${meta.fps}`)
   const DUR = Number(opt.duration || meta.duration)
   if (!DUR || DUR <= 0) die('拿不到时长：给 --duration 或让 scene.duration 有值')
+  if (opt.motionBlur > 0 && FPS >= 60 && !opt.allowHeavy) {
+    const frames = Math.round(DUR * FPS * 4)
+    die(`默认拒绝 60fps + 运动模糊：${DUR}s 会变成 ${frames} 帧（4 倍子帧）。
+  实测这条组合在长片里必然触发 CDP 截图超时，而且失败一次就白烧十几分钟。
+  续渲（--resume）能救回已渲帧，但更好的做法：
+    · 要顺滑用 60fps 无模糊（--fps 60 --motion-blur 0），或
+    · 要快门用 30fps + 180°（--fps 30 --motion-blur 180）。
+  两者都试过还不够、明确要 60fps 快门，再加 --allow-heavy。`)
+  }
 
   for (const c of conns) {
     await c.send('Emulation.setDeviceMetricsOverride', {
@@ -595,9 +611,83 @@ try {
     }
     await Promise.all(conns.map(drainStill))
     produced = out.filter(Boolean)
-    console.log(JSON.stringify({ ok: true, mode: 'still', guides: opt.guides, files: produced, ms: Date.now() - t0 }, null, 2))
+
+    // --still + --sheet：把关键帧拼成一张接触表（审图一次看 6–12 帧）。
+    // 旧实现这里只出单帧 PNG，sheet 被忽略，导致模型逐张 read_image。
+    let stillSheet = null
+    if (opt.sheet && produced.length) {
+      const cols = Math.min(3, produced.length)
+      const cw = 560, ch = 315
+      const args = ['-y', '-v', 'error']
+      for (const f of produced) args.push('-i', f)
+      const scaled = produced.map((_, k) =>
+        `[${k}:v]scale=${cw}:${ch}:force_original_aspect_ratio=decrease,pad=${cw}:${ch}:(ow-iw)/2:(oh-ih)/2:color=0x101010[v${k}]`).join(';')
+      const layout = produced.map((_, k) => `${(k % cols) * cw}_${Math.floor(k / cols) * ch}`).join('|')
+      const fc = produced.length === 1
+        ? scaled
+        : `${scaled};${produced.map((_, k) => `[v${k}]`).join('')}xstack=inputs=${produced.length}:layout=${layout}:fill=0x101010`
+      stillSheet = path.join(stillDir, 'contact-sheet.png')
+      const r = await run(ffmpeg, [...args, '-filter_complex', fc, '-frames:v', '1', stillSheet], { silent: true })
+      if (r.code !== 0) {
+        stillSheet = null
+        log(`  接触表生成失败：${r.err.split('\n').slice(-2).join(' ')}`)
+      } else {
+        log(`  接触表 -> ${path.relative(process.cwd(), stillSheet)}`)
+      }
+    }
+    console.log(JSON.stringify({ ok: true, mode: 'still', guides: opt.guides, sheet: stillSheet, files: produced, ms: Date.now() - t0 }, null, 2))
   } else {
     if (opt.guides) log('  提示：--guides 只对 --still 生效，成片里不叠辅助线')
+
+    // ---- 帧级续渲 ----
+    // 一次 3600 帧的渲染跑到第 1437 帧 CDP 超时，旧行为是把 1437 帧全丢了再从头来。
+    // 做法：源文件（HTML + 同目录/子目录的 js/css/json/图片/字体）的 路径+大小+mtime
+    // 与本次渲染参数一起算成签名写进 frames-*/.signature；签名没变就复用已有帧。
+    // 场景改过 → 签名变 → 自动清空旧帧从 0 开始，不会混入上一版的帧。
+    const exts = new Set(['.html', '.htm', '.js', '.mjs', '.css', '.json', '.svg', '.png', '.jpg', '.jpeg', '.webp', '.gif', '.woff', '.woff2', '.ttf', '.otf'])
+    const stamps = []
+    const walk = async (dir, rel = '') => {
+      let ents = []
+      try { ents = await readdir(dir, { withFileTypes: true }) } catch { return }
+      for (const e of ents.sort((a, b) => a.name.localeCompare(b.name))) {
+        if (e.isDirectory()) {
+          if (/^(frames-|node_modules$|\.git$|out$)/.test(e.name)) continue
+          await walk(path.join(dir, e.name), rel + e.name + '/')
+        } else if (e.isFile() && exts.has(path.extname(e.name).toLowerCase())) {
+          const st = await stat(path.join(dir, e.name))
+          stamps.push(`${rel}${e.name}:${st.size}:${Math.round(st.mtimeMs)}`)
+        }
+      }
+    }
+    await walk(rootDir)
+    const subPre = opt.motionBlur > 0 ? 4 : 1
+    const totalPre = Math.max(1, Math.round(DUR * FPS * subPre))
+    const signature = createHash('sha256').update(JSON.stringify({
+      html: path.relative(rootDir, htmlAbs), W, H, FPS, DUR,
+      scale: Number(opt.scale) || 1, alpha: !!opt.alpha, motionBlur: opt.motionBlur || 0,
+      sub: subPre, gl: opt.gl || null, files: stamps,
+    })).digest('hex').slice(0, 16)
+    const sigFile = path.join(framesDir, '.signature')
+    let oldSig = ''
+    try { oldSig = (await readFile(sigFile, 'utf8')).trim() } catch {}
+    const canResume = opt.resume && oldSig === signature
+    if (!canResume) {
+      await rm(framesDir, { recursive: true, force: true })
+      await mkdir(framesDir, { recursive: true })
+    }
+    await writeFile(sigFile, signature)
+    const reusable = new Set()
+    if (canResume) {
+      for (let i = 0; i < totalPre; i++) {
+        const f = path.join(framesDir, `f${String(i).padStart(5, '0')}.png`)
+        try { if ((await stat(f)).size > 1000) reusable.add(i) } catch {}
+      }
+      if (reusable.size) log(`  续渲：复用已有 ${reusable.size}/${totalPre} 帧，从第 ${reusable.size} 帧继续`)
+    }
+    if (opt.resume && opt.motionBlur > 0 && reusable.size) {
+      log('  提示：运动模糊是按 4 倍子帧重放后再平均，续渲只复用子帧序列，不影响成片')
+    }
+
 
     // ---- 运动模糊：以 SUB 倍帧率渲染，再按曝光窗在 ffmpeg 里做时间平均 ----
     // 快门角度 deg 对应的曝光 = (deg/360)/FPS 秒。以 FPS*SUB 采样后，
@@ -617,9 +707,11 @@ try {
         const i = cursor++
         if (i >= total) break
         const t = i / RENDER_FPS
-        await c.evaluate(seekScript(t))
         const f = path.join(framesDir, `f${String(i).padStart(5, '0')}.png`)
-        await shot(f, c)
+        if (!reusable.has(i)) {
+          await c.evaluate(seekScript(t))
+          await shot(f, c)
+        }
         produced.push(f)
         done++
         if (!opt.quiet && (done === 1 || done % tick === 0 || done === total)) {
@@ -722,7 +814,7 @@ try {
     console.log(JSON.stringify({
       ok: true, video: outPath, sheet: sheetPath, frames: total, fps: FPS,
       renderFps: RENDER_FPS, motionBlur: opt.motionBlur || 0, blurMix: mixFrames, gl: opt.glUsed || 'auto',
-      jobs: conns.length,
+      jobs: conns.length, reused: reusable.size,
       duration: DUR, size: `${W}x${H}`, bytes: sz,
       next: `node audit.mjs --video "${outPath}" --fps ${FPS} --duration ${DUR} --width ${W} --height ${H}`,
     }, null, 2))

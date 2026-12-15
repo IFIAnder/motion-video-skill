@@ -82,6 +82,33 @@ description: '用代码做动画、视频和配乐：片头/动效/字幕动画/
 
 所以：**先别优化渲染器，先别写更多帧，先去数"我打算渲几遍"。**
 
+### 第二次实录：60 秒 60fps 作品集短片（150 分钟）
+
+一部 8 章、60 秒、60fps（3600 帧）的作品集短片，4 个会话并行（主控 + 排版动效 + UI 动效 + 声音），
+墙钟 17:19→19:34 = **135 分钟**（用户记忆约 150 分钟）。拆开看：
+
+| 来源 | 时长 | 说明 |
+| --- | --- | --- |
+| 主会话 render 61 次 | **65.0 min** | 3600 帧 + 各章多遍；四会话共 18 次 `CDP 超时：Page.captureScreenshot` |
+| 主会话 list 轮询 60 次 | **16.7 min** | 几乎全是 `Start-Sleep -Seconds 45..85; Get-ChildItem out/...` |
+| 主会话 ffmpeg / verify / audit | 11.8 min | 正常开销 |
+| 三路子代理并行 | 83.8 / 112.4 / 89.6 min | 排版 25 次 render、UI 18 次、声音 94 次 edit；锁等待单次 745s / 668s / 202s |
+| 审图 | 195 次 read_image | 主 41、排 36、UI 69、声 49 |
+
+关键事故：`--fps 60 --motion-blur 180` 是 4 倍子帧（60 秒就是 14400 帧），S0 渲到
+**1437/1440 帧**时 `CDP 超时：Page.captureScreenshot`（273 秒），**1437 帧随进程退出全部丢弃**，
+下一次从第 0 帧重来；30fps + 180° 在 S4 也超时。另有大量 `Start-Sleep` 轮询等渲染文件 / 等锁。
+
+对策（已实现）：
+
+- `--resume` 默认开：签名（HTML + 依赖文件 path/size/mtime + 渲染参数）一致就复用残帧，
+  中断后同一命令重跑从第 1437 帧继续；改了源文件签名变，自动清空旧帧从 0 开始
+- `--still ... --sheet` 真正拼接触表（之前 still 模式忽略 `--sheet`）
+- `--still` 不占视频渲染的单实例锁（关键帧几十毫秒，不该被十分钟的视频渲染挡住）
+- 60fps + 运动模糊默认拒绝，除非显式 `--allow-heavy`（先用 60fps 无模糊或 30fps + 180°）
+- 等渲染用后台 job + `job_output wait`，**禁止 `Start-Sleep` 轮询**；子代理只交 HTML / still，
+  视频渲染由主控统一排队
+
 ### 正确的提速顺序
 
 1. **先杀浪费**：全量改增量、单帧改拼图、并发改串行、合并重复启动、删冗余文档
@@ -140,7 +167,8 @@ description: '用代码做动画、视频和配乐：片头/动效/字幕动画/
 11. **验收不放水，也不许并发渲染。**
     `audit` 报 WARN 不等于"可以交"：**硬跳变（jump）与纯色帧（flat）必须清零或逐条解释**，
     否则重做。`verify`/`rigcheck`/`audiocheck` 有 FAIL 一律不许继续。
-    渲染**一次只跑一个 `render.mjs` 进程**——脚本带单实例锁，并发只会互相抢 CPU。
+    渲染**一次只跑一个 `render.mjs` 进程**（`--still` 关键帧不占锁，可与长渲染共存）——
+    脚本带单实例锁，并发只会互相抢 CPU。
     要并行就给 `render.mjs` 加 `--jobs 4`（同一个 Chrome 里开 4 个 tab，实测 1.57 倍速，
     像素差 PSNR >53dB 可忽略），不是起多个进程。
 12. **分章渲染：改哪章渲哪章，全量渲染只在定稿时出现一次。**
@@ -164,6 +192,18 @@ description: '用代码做动画、视频和配乐：片头/动效/字幕动画/
     每次都要重新 prefill 一遍上下文——这是比渲染更贵的开销，而且不产生任何画面质量。
     一条命令出拼图：`--still 0,2,4,6,8,10,12,14 --sheet`，看一张 8 格图就能定位问题在第几段。
     只有"已经知道问题在这一帧、要看细节"时才单独放大那一帧，而且要用 `--guides` 顺带看构图。
+14. **渲染中断先续渲，不要从第 0 帧重来。**
+    `--resume` 默认开（签名一致就复用 `frames-*` 里已有的帧）。CDP 超时后保留现场，
+    同一命令重跑，日志会写 `续渲：复用已有 1437/1440 帧`。不要手动删 `frames-*`；
+    只有明确要丢弃残留才用 `--no-resume`。
+15. **不许用 `Start-Sleep` 轮询等渲染或等锁。**
+    把渲染放进后台 job，用 `job_output wait: true`（或等完成通知）一次拿到结果；
+    轮询 60 次等于 60 次模型往返 + 60 次 prefill，什么也没换来。
+    锁被占时不要循环重试：`--still` 不占锁可以直接跑；视频渲染排队等主控统一渲。
+16. **60fps + 运动模糊是默认禁区。**
+    它等于 4 倍子帧（10 秒片 7200 帧），实测长片必撞 CDP 截图超时。
+    要顺滑用 60fps 无模糊，要快门用 30fps + 180°；两者都不够再加 `--allow-heavy`。
+    真撞了超时就用第 14 条续渲救回已渲帧。
 
 ---
 
@@ -535,7 +575,7 @@ node scripts/audit.mjs --video out/v.gif --loop           # 循环接缝检查
 node scripts/audit.mjs --video out/v.mp4 --json out/audit.json
 ```
 
-`render.mjs` 参数：`--html --out --fps --duration --width --height --scale --format(mp4|webm|gif|webp|apng|png) --still --sheet --alpha --file --keep-frames --chrome --check --quiet`
+`render.mjs` 参数：`--html --out --fps --duration --width --height --scale --format(mp4|webm|gif|webp|apng|png) --still --sheet --alpha --file --keep-frames --jobs --resume --no-resume --allow-heavy --chrome --check --quiet`
 `verify.mjs` 参数：`--html --select --props --from --to --steps --idempotent --all --json --file --chrome`
 `audit.mjs` 参数：`--video --fps --duration --width --height --grid --loop --pixel-thresh --json --quiet`
 
